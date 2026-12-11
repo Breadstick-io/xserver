@@ -537,11 +537,20 @@ void lorieSetWindowPixmap(WindowPtr pWindow, PixmapPtr newPixmap) {
     // Breadstick rootless: a top-level window's backing pixmap just changed — typically because
     // it was resized (Composite reallocated it). Re-export the new buffer + geometry so the
     // host (Android) window redraws at the new size instead of stretching a stale buffer.
+    // A presented pixmap stops being the window's here, whatever the window's state. Composite
+    // takes a window's pixmap away as the window is unrealized, AFTER the window is marked so and
+    // BEFORE our own unrealize hook runs, and then drops its reference: a program that had freed
+    // its pixmaps first (an orderly exit: swapchain, then window) left this side holding a
+    // pointer to freed memory, and the hook then "held" it (found with the first program that
+    // exits that way, 2026-12-11: the X server, and with it the app, ended on a double free at
+    // the next window with the same id). lorieFlipLeft takes its own reference while the pixmap
+    // is still alive, and does nothing for a window that shows no presented pixmap.
+    if (!isRoot && !lorieFlipInProgress && lorieRootlessEnabled())
+        lorieFlipLeft(pWindow);
     if (!isRoot && lorieRootlessEnabled() && pWindow->realized && lorieIsTopLevel(pWindow)) {
         if (lorieFlipInProgress)
             return; // a Present flip: the frame clock tells the app, once a frame at most
-        lorieFlipLeft(pWindow); // Composite replaced a presented pixmap (a resize)
-        lorieReportWindow(pWindow, 1);
+        lorieReportWindow(pWindow, 1); // Composite replaced the window's pixmap (a resize)
     }
 }
 
