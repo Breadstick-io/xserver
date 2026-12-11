@@ -218,6 +218,24 @@ __LIBC_HIDDEN__ LorieBuffer* LorieBuffer_allocate(int32_t width, int32_t height,
     return allocate(width, width, height, format, type, ahardwarebuffer, fd, size, 0, true);
 }
 
+// Breadstick (gpu docs/a1-native-present-2026-12.md): a buffer a Linux program's GPU driver renders
+// into directly. The same CPU usage as every other window buffer (the X server still reads and
+// writes it: a resize copy, GetImage) plus color output, so the allocator hands out memory a GPU
+// can draw to. Zeroed like the others.
+__LIBC_HIDDEN__ LorieBuffer* LorieBuffer_allocateRenderable(int32_t width, int32_t height, int8_t format) {
+    AHardwareBuffer *b = NULL;
+    AHardwareBuffer_Desc desc = { .width = width, .height = height, .format = format, .layers = 1,
+            .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+                     | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER };
+    if (width <= 0 || height <= 0 || AHardwareBuffer_allocate(&desc, &b) != 0 || !b)
+        return NULL;
+    LorieBuffer_zeroAHardwareBuffer(b);
+    LorieBuffer *buffer = allocate(0, 0, 0, 0, LORIEBUFFER_AHARDWAREBUFFER, b, -1, 0, 0, false);
+    if (!buffer)
+        AHardwareBuffer_release(b);
+    return buffer;
+}
+
 __LIBC_HIDDEN__ LorieBuffer* LorieBuffer_wrapFileDescriptor(int32_t width, int32_t stride, int32_t height, int8_t format, int fd, off_t offset) {
     return allocate(width, stride, height, format, LORIEBUFFER_FD, NULL, fd, stride * height * sizeof(uint32_t), offset, false);
 }

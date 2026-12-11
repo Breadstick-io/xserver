@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <present.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <dri3.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -111,6 +112,12 @@ typedef struct {
     // Breadstick (gpu A2-DESIGN.md 6a): our end of the socket the buffer came through, plus 1
     // (0 = none). The GPU server sends each frame's fence down it; see lorieFrameNotReady.
     int fenceSock;
+    // Breadstick (gpu docs/a1-native-present-2026-12.md): the buffer's own dma-buf, plus 1 (0 =
+    // none), for a pixmap a program's GPU driver renders into (lorieFdsFromPixmap). The driver
+    // attaches each frame's fence to it; lorieFrameNotReady asks the kernel for that fence.
+    int dmabufFd;
+    uint32_t a1Offset;
+    uint64_t a1Modifier;
 } LoriePixmapPriv;
 
 #define LORIE_PIXMAP_PRIV_FROM_PIXMAP(pixmap) (pixmap ? ((LoriePixmapPriv*) exaGetPixmapDriverPrivate(pixmap)) : NULL)
@@ -1875,6 +1882,28 @@ static int lorieFrameTakeFence(int sock) {
     return fence;
 }
 
+// The fence of whatever is still drawing into a dma-buf (a kernel sync file), or -1: nothing is,
+// or this kernel cannot say. A program's GPU driver attaches each frame's fence to the buffer
+// before it presents (Mesa's WSI: DMA_BUF_IOCTL_IMPORT_SYNC_FILE), so nothing travels with the
+// request and the program never waits for the GPU.
+static int lorieDmabufWriteFence(int dmabuf) {
+    struct { uint32_t flags; int32_t fd; } arg = { .flags = 1 /* DMA_BUF_SYNC_READ: wait for writers */, .fd = -1 };
+    static int unsupported;
+    if (unsupported)
+        return -1;
+    // DMA_BUF_IOCTL_EXPORT_SYNC_FILE = _IOWR('b', 2, struct dma_buf_export_sync_file)
+    if (ioctl(dmabuf, _IOWR('b', 2, arg), &arg) != 0) {
+        if (errno == ENOTTY || errno == EINVAL || errno == EACCES || errno == EPERM) {
+            unsupported = 1;
+            log(ERROR, "native present: no fence from a dma-buf here (%s): frames are shown as presented", strerror(errno));
+        }
+        return -1;
+    }
+    if (arg.fd >= 0)
+        fcntl(arg.fd, F_SETFD, FD_CLOEXEC);
+    return arg.fd;
+}
+
 static void lorieFrameWaitHere(int fence) {
     struct pollfd p = { .fd = fence, .events = POLLIN };
     poll(&p, 1, 100);
@@ -1886,7 +1915,7 @@ static void lorieFrameWaitHere(int fence) {
 Bool lorieFrameNotReady(PixmapPtr pixmap, void (*cb)(void *param), void *param) {
     LoriePixmapPriv *priv = pixmap ? exaGetPixmapDriverPrivate(pixmap) : NULL;
     struct lorieFrameWait *slot = NULL;
-    if (!priv || !priv->fenceSock)
+    if (!priv || (!priv->fenceSock && !priv->dmabufFd))
         return FALSE;
     for (int i = 0; i < LORIE_MAX_FRAME_WAITS; i++) {
         if (lorieFrameWaits[i].used && lorieFrameWaits[i].param == param)
@@ -1894,7 +1923,7 @@ Bool lorieFrameNotReady(PixmapPtr pixmap, void (*cb)(void *param), void *param) 
         if (!slot && !lorieFrameWaits[i].used)
             slot = &lorieFrameWaits[i];
     }
-    int fence = lorieFrameTakeFence(priv->fenceSock - 1);
+    int fence = priv->fenceSock ? lorieFrameTakeFence(priv->fenceSock - 1) : lorieDmabufWriteFence(priv->dmabufFd - 1);
     if (fence < 0)
         return FALSE; // no fence came with this frame: the GPU server waited for it itself
     struct pollfd p = { .fd = fence, .events = POLLIN };
@@ -1928,6 +1957,8 @@ void lorieExaDestroyPixmap(__unused ScreenPtr pScreen, void *driverPriv) {
     LoriePixmapPriv *priv = driverPriv;
     if (priv->fenceSock)
         close(priv->fenceSock - 1);
+    if (priv->dmabufFd)
+        close(priv->dmabufFd - 1);
     if (priv->buffer) {
         if (priv->locked)
             LorieBuffer_unlock(priv->buffer);
@@ -2057,6 +2088,126 @@ static PixmapPtr loriePixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *
     return NULL;
 }
 
+// --- Breadstick: buffers for a program's own GPU driver (gpu docs/a1-native-present-2026-12.md). ---
+//
+// DRI3 BuffersFromPixmap, the direction Android allows: the program makes an ordinary pixmap and
+// asks for its buffer; the pixmap's memory becomes an AHardwareBuffer a GPU can render into, and
+// the program gets that buffer's dma-buf, its row length and its layout (DRM modifier). Its Vulkan
+// driver imports the dma-buf and draws straight into what Android will show; presenting the
+// pixmap is then a flip (lorieWindowFlip), or one copy where a window manager composes.
+//
+// Android has no public call for "the dma-buf of an AHardwareBuffer". The buffer's native handle
+// carries it, in a layout that belongs to the device's allocator, so each known allocator is
+// recognized by its own marks and anything else is refused (the program then presents the way it
+// did before). Known: minigbm's gralloc (Intel and other ChromeOS-family devices).
+//
+// The app looks for this marker in the library before it tells a Linux instance the path exists
+// (linux/NativePresent.kt), so an app whose X server lacks it never writes the feature word.
+static const char lorieNativePresentMarker[] = "BSL-FEATURE:gpu-present-native-v1";
+
+typedef struct { int version, numFds, numInts; int data[0]; } lorieNativeHandle;
+
+static const lorieNativeHandle *lorieAhbHandle(AHardwareBuffer *b) {
+    static const lorieNativeHandle *(*get)(const AHardwareBuffer *);
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        void *lib = dlopen("libnativewindow.so", RTLD_NOW);
+        if (lib)
+            get = dlsym(lib, "AHardwareBuffer_getNativeHandle");
+        if (!get)
+            log(ERROR, "native present: no AHardwareBuffer_getNativeHandle");
+    }
+    return get && b ? get(b) : NULL;
+}
+
+// minigbm's cros_gralloc_handle (packed, fixed slots after the native_handle header):
+// fds[5], strides[4], offsets[4], sizes[4], id, width, height, format (DRM), tiling,
+// format_modifier (64), use_flags (64), magic.
+#define CROS_GRALLOC_MAGIC 0xABCDDCBAu
+static Bool lorieCrosGrallocLayout(const lorieNativeHandle *h, const AHardwareBuffer_Desc *d,
+                                   int *fd, uint32_t *stride, uint32_t *offset, uint64_t *modifier) {
+    if (!h || h->numFds < 1 || h->numFds > 5 || h->numFds + h->numInts < 27)
+        return FALSE;
+    const uint32_t *u = (const uint32_t *) h->data;
+    if (u[26] != CROS_GRALLOC_MAGIC || u[18] != d->width || u[19] != d->height)
+        return FALSE;
+    if (h->data[1] >= 0 && h->numFds > 1 && u[6] != 0)
+        return FALSE; // a second plane with pixels in it: not a format we hand out
+    *fd = h->data[0];
+    *stride = u[5];
+    *offset = u[9];
+    *modifier = ((uint64_t) u[23] << 32) | u[22];
+    return *fd >= 0 && *stride >= d->width * 4;
+}
+
+static int lorieNativePresentEnabled(void) {
+    static int v = -1;
+    if (v == -1) {
+        const char *e = getenv("BREADSTICK_NATIVE_PRESENT"); // "0" turns it off
+        v = !(e && e[0] == '0');
+        // Said once, at the first request; it also keeps the marker in the library.
+        log(INFO, "native present %s (%s)", v ? "on" : "off", lorieNativePresentMarker);
+    }
+    return v;
+}
+
+static int lorieFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets, uint64_t *modifier) {
+    LoriePixmapPriv *priv = pixmap ? exaGetPixmapDriverPrivate(pixmap) : NULL;
+    AHardwareBuffer_Desc desc = {0};
+    int fd = -1;
+    if (!lorieNativePresentEnabled() || !priv || !priv->buffer || priv->mem)
+        return 0;
+    if (pixmap->drawable.bitsPerPixel != 32 || (pixmap->drawable.depth != 24 && pixmap->drawable.depth != 32))
+        return 0;
+    if (pixmap == screen->GetScreenPixmap(screen) || pixmap->refcnt != 1)
+        return 0; // only a pixmap nothing else uses yet: a window's own pixmap is never handed out
+
+    if (!priv->dmabufFd) {
+        // First request: the pixmap's memory becomes a buffer a GPU can draw into. What the
+        // pixmap held is not carried over (a program asks right after CreatePixmap).
+        if (LorieBuffer_description(priv->buffer)->type != LORIEBUFFER_REGULAR)
+            return 0;
+        // The same format every window buffer has (X's BGRX bytes in what Android calls RGBX;
+        // the app swaps red and blue when it draws). With no alpha for Android to honor, a
+        // depth 24 window cannot turn see-through whatever the program leaves in that byte.
+        LorieBuffer *nb = LorieBuffer_allocateRenderable(pixmap->drawable.width, pixmap->drawable.height,
+                pixmap->drawable.depth == 32 ? AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM : AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
+        if (!nb)
+            return 0;
+        const LorieBuffer_Desc *nd = LorieBuffer_description(nb);
+        uint32_t stride = 0, offset = 0;
+        uint64_t mod = 0;
+        AHardwareBuffer_describe(nd->buffer, &desc);
+        if (!lorieCrosGrallocLayout(lorieAhbHandle(nd->buffer), &desc, &fd, &stride, &offset, &mod)
+            || stride != (uint32_t) nd->stride * 4 || (fd = fcntl(fd, F_DUPFD_CLOEXEC, 3)) < 0) {
+            static int said;
+            if (!said++)
+                log(ERROR, "native present: this device's buffer layout is not one we know; programs keep the old path");
+            LorieBuffer_release(nb);
+            return 0;
+        }
+        if (priv->locked)
+            LorieBuffer_unlock(priv->buffer);
+        priv->locked = NULL;
+        priv->wasLocked = FALSE;
+        LorieBuffer_release(priv->buffer);
+        priv->buffer = nb;
+        priv->imported = true; // drawn by a GPU, never kept locked: what lorieWindowFlip asks for
+        priv->dmabufFd = fd + 1;
+        priv->a1Offset = offset;
+        priv->a1Modifier = mod;
+        screen->ModifyPixmapHeader(pixmap, 0, 0, 0, 0, nd->stride * 4, NULL);
+    }
+
+    if ((fds[0] = fcntl(priv->dmabufFd - 1, F_DUPFD_CLOEXEC, 3)) < 0)
+        return 0;
+    strides[0] = LorieBuffer_description(priv->buffer)->stride * 4;
+    offsets[0] = priv->a1Offset;
+    *modifier = priv->a1Modifier;
+    return 1;
+}
+
 static int lorieGetFormats(__unused ScreenPtr screen, CARD32 *num_formats, CARD32 **formats) {
     static CARD32 format = DRM_FORMAT_ARGB8888;
     *num_formats = 1;
@@ -2080,7 +2231,7 @@ static int lorieGetModifiers(__unused ScreenPtr screen, uint32_t format, uint32_
 
 static dri3_screen_info_rec lorieDri3Info = {
         .version = 2,
-        .fds_from_pixmap = FalseNoop,
+        .fds_from_pixmap = lorieFdsFromPixmap,
         .pixmap_from_fds = loriePixmapFromFds,
         .get_formats = lorieGetFormats,
         .get_modifiers = lorieGetModifiers,

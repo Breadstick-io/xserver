@@ -60,6 +60,12 @@ LorieBuffer* _Nullable LorieBuffer_allocate(int32_t width, int32_t height, int8_
 LorieBuffer* _Nullable LorieBuffer_wrapFileDescriptor(int32_t width, int32_t stride, int32_t height, int8_t format, int fd, off_t offset);
 
 /**
+ * Allocates an AHardwareBuffer a GPU can render into (CPU access kept), zeroed.
+ * Breadstick: buffers handed to a Linux program's GPU driver (DRI3 BuffersFromPixmap).
+ */
+LorieBuffer* _Nullable LorieBuffer_allocateRenderable(int32_t width, int32_t height, int8_t format);
+
+/**
  * Wraps given AHardwareBuffer into LorieBuffer.
  * Takes ownership on the given AHardwareBuffer.
  *
