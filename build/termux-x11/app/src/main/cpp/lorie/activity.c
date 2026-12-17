@@ -8,6 +8,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -30,6 +31,32 @@
 // close the server's socket end, breaking the resize/event channel. Give the renderer its
 // own private fd — its end of the getXConnection socketpair.
 static volatile int conn_fd = -1;
+
+// One event, with its payload when it has one, on its own in the stream. The app sends from several
+// threads (keys and window commands from the main thread, the screen size from LorieView's), and
+// the server reads an event's payload as the bytes that follow it: a window command that landed
+// between a screen size and its name was read as the name and lost. The Enhanced Desktop resizes
+// both when the on-screen keyboard shows or hides, and one time in three a window stayed as tall as
+// before, under the keyboard (Pixel 10 Pro XL, 2026-12-16). A key's release was lost the same way.
+static void lorieSend(const lorieEvent *e, const void *payload, size_t size) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    struct iovec iov[2] = { { (void*) e, sizeof(*e) }, { (void*) payload, payload ? size : 0 } };
+    int at = 0;
+    pthread_mutex_lock(&lock);
+    int fd = conn_fd;
+    while (fd != -1 && at < 2) {
+        if (!iov[at].iov_len) { at++; continue; }
+        ssize_t n = writev(fd, iov + at, 2 - at);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) { struct pollfd p = { fd, POLLOUT, 0 }; if (poll(&p, 1, 1000) > 0) continue; }
+            break;
+        }
+        for (; at < 2 && (size_t) n >= iov[at].iov_len; at++) n -= (ssize_t) iov[at].iov_len;
+        if (at < 2) { iov[at].iov_base = (char*) iov[at].iov_base + n; iov[at].iov_len -= (size_t) n; }
+    }
+    pthread_mutex_unlock(&lock);
+}
 
 // Breadstick rootless: remember received buffers by id (read-loop thread only — no lock
 // needed) so a window-state event can hand the matching AHardwareBuffer to Java.
@@ -426,14 +453,14 @@ static void startLogcat(JNIEnv *env, __unused jobject cls, jint fd) {
 static void setClipboardSyncEnabled(__unused JNIEnv* env, __unused jobject cls, jboolean enable, __unused jboolean ignored) {
     if (conn_fd != -1) {
         lorieEvent e = { .clipboardEnable = { .t = EVENT_CLIPBOARD_ENABLE, .enable = enable } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
 static void sendClipboardAnnounce(__unused JNIEnv *env, __unused jobject thiz) {
     if (conn_fd != -1) {
         lorieEvent e = { .type = EVENT_CLIPBOARD_ANNOUNCE };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
@@ -442,8 +469,7 @@ static void sendClipboardEvent(JNIEnv *env, __unused jobject thiz, jbyteArray te
         jsize length = (*env)->GetArrayLength(env, text);
         jbyte* str = (*env)->GetByteArrayElements(env, text, NULL);
         lorieEvent e = { .clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = length } };
-        write(conn_fd, &e, sizeof(e));
-        write(conn_fd, str, length);
+        lorieSend(&e, str, length);
         (*env)->ReleaseByteArrayElements(env, text, str, JNI_ABORT);
     }
 }
@@ -452,11 +478,9 @@ static void sendWindowChange(__unused JNIEnv* env, __unused jobject cls, jint wi
     if (conn_fd != -1) {
         const char *name = (!jname || width <= 0 || height <= 0) ? NULL : (*env)->GetStringUTFChars(env, jname, JNI_FALSE);
         lorieEvent e = { .screenSize = { .t = EVENT_SCREEN_SIZE, .width = width, .height = height, .framerate = framerate, .name_size = (name ? strlen(name) : 0) } };
-        write(conn_fd, &e, sizeof(e));
-        if (name) {
-            write(conn_fd, name, strlen(name));
+        lorieSend(&e, name, e.screenSize.name_size);
+        if (name)
             (*env)->ReleaseStringUTFChars(env, jname, name);
-        }
     }
 }
 
@@ -465,14 +489,14 @@ static void sendMouseEvent(__unused JNIEnv* env, __unused jobject cls, jfloat x,
         if (which_button > 0)
             (*env)->CallVoidMethod(env, globalThiz, MainActivity.resetIme);
         lorieEvent e = { .mouse = { .t = EVENT_MOUSE, .x = x, .y = y, .detail = which_button, .down = button_down, .relative = relative } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
 static void sendTouchEvent(__unused JNIEnv* env, __unused jobject cls, jint action, jint id, jint x, jint y) {
     if (conn_fd != -1 && action != -1) {
         lorieEvent e = { .touch = { .t = EVENT_TOUCH, .type = action, .id = id, .x = x, .y = y } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
@@ -482,14 +506,14 @@ static void sendStylusEvent(__unused JNIEnv *env, __unused jobject thiz, jfloat 
     if (conn_fd != -1) {
         (*env)->CallVoidMethod(env, globalThiz, MainActivity.resetIme);
         lorieEvent e = { .stylus = { .t = EVENT_STYLUS, .x = x, .y = y, .pressure = pressure, .tilt_x = tilt_x, .tilt_y = tilt_y, .orientation = orientation, .buttons = buttons, .eraser = eraser, .mouse = mouse } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
 static void requestStylusEnabled(__unused JNIEnv *env, __unused jclass clazz, jboolean enabled) {
     if (conn_fd != -1) {
         lorieEvent e = { .stylusEnable = { .t = EVENT_STYLUS_ENABLE, .enable = enabled } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
@@ -498,7 +522,7 @@ static jboolean sendKeyEvent(__unused JNIEnv* env, __unused jobject cls, jint sc
         int code = (scan_code) ?: android_to_linux_keycode[key_code];
         log(DEBUG, "Sending key: %d (%d %d %d)", code + 8, scan_code, key_code, key_down);
         lorieEvent e = { .key = { .t = EVENT_KEY, .key = code + 8, .state = key_down } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 
     return true;
@@ -529,7 +553,7 @@ static void sendTextEvent(JNIEnv *env, __unused jobject thiz, jbyteArray text) {
 
             log(DEBUG, "Sending unicode event: %lc (U+%X)", wc, wc);
             lorieEvent e = { .unicode = { .t = EVENT_UNICODE, .code = wc } };
-            write(conn_fd, &e, sizeof(e));
+            lorieSend(&e, NULL, 0);
             p += len;
             if (p - (char*) str >= length)
                 break;
@@ -546,7 +570,7 @@ static void sendWindowCommand(__unused JNIEnv *env, __unused jclass clazz, jint 
     if (conn_fd != -1) {
         lorieEvent e = { .windowCommand = { .t = EVENT_WINDOW_COMMAND, .op = (uint8_t) op, .window = (uint32_t) window,
                                             .x = x, .y = y, .w = w, .h = h } };
-        write(conn_fd, &e, sizeof(e));
+        lorieSend(&e, NULL, 0);
     }
 }
 
