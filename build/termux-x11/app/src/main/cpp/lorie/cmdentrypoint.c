@@ -686,6 +686,13 @@ void DDXNotifyFocusChanged(DeviceIntPtr pDev, WindowPtr to) {
                 w = w->parent;
             if (w->parent)
                 e.focusChanged.window = (uint32_t) w->drawable.id;
+            // A menu holding the keyboard is not a window with the focus. GTK grabs the keyboard for a
+            // menu it opens, and a grab sends focus events like a real move. Told of it, the app took
+            // the menu for the focused window, so the press on a menu item first raised the program's
+            // window over the menu, and the click landed behind it: Paste in the terminal's right-click
+            // menu and LibreOffice's toolbar menus did nothing in Floating (app 3.0 to 4.0.0).
+            if (w->parent && w->overrideRedirect)
+                e.focusChanged.known = 0;
         }
     }
     write(conn_fd, &e, sizeof(e));
